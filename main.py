@@ -1,12 +1,16 @@
 import os
 
+import httpx
 import psycopg
 from dotenv import load_dotenv
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from psycopg.rows import dict_row
 
 load_dotenv()  # reads the .env file in this folder
 
 app = FastAPI(title="ISL Learning API")
+bearer = HTTPBearer()  # adds the "Authorize" button on /docs
 
 
 def connect():
@@ -31,3 +35,38 @@ def health_db():
         print("Database error:", error)
         raise HTTPException(503, "Database connection failed")
     return {"status": "ok", "words": words}
+
+
+def current_user_id(token: HTTPAuthorizationCredentials = Depends(bearer)) -> str:
+    """Ask Supabase Auth who owns this login token."""
+    try:
+        response = httpx.get(
+            os.environ["SUPABASE_URL"].rstrip("/") + "/auth/v1/user",
+            headers={
+                "apikey": os.environ["SUPABASE_PUBLISHABLE_KEY"],
+                "Authorization": f"Bearer {token.credentials}",
+            },
+            timeout=10,
+        )
+    except httpx.HTTPError:
+        raise HTTPException(503, "Login service unavailable")
+    if response.status_code != 200:
+        print("Login check failed:", response.status_code)
+        raise HTTPException(401, "Invalid or expired login")
+    return response.json()["id"]
+
+
+@app.get("/me")
+def me(user_id: str = Depends(current_user_id)):
+    with connect() as conn:
+        profile = conn.cursor(row_factory=dict_row).execute(
+            """SELECT u.username, u.display_name, u.daily_goal_xp,
+                      s.xp_total, s.pearls, s.hearts,
+                      s.streak_current, s.streak_longest, s.streak_freezes
+               FROM users u JOIN user_stats s ON s.user_id = u.id
+               WHERE u.id = %s""",
+            (user_id,),
+        ).fetchone()
+    if profile is None:
+        raise HTTPException(404, "Profile not found")
+    return profile
